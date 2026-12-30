@@ -859,7 +859,8 @@ struct Inflight {
     flushing: bool,
     /// A put posted this pass: gets the peer's one flush of the pass.
     await_flush: bool,
-    /// That flush, shared by the puts it covers (`req` is then done).
+    /// That flush, shared by the puts it covers; the op also waits for its
+    /// own `req`.
     shared: Option<Rc<RefCell<SharedFlush>>>,
     done: Arc<Completion>,
 }
@@ -1573,10 +1574,11 @@ impl State {
                 if o.await_flush && o.peer == p {
                     o.await_flush = false;
                     if let Some(f) = &f {
-                        // the flush completes only after the put: its own
-                        // request is just reaped
-                        self.orphans
-                            .push(std::mem::replace(&mut o.req, Req::done()));
+                        // The op completes once both its own request and the
+                        // flush have: a flush does not wait for every
+                        // transport's puts (UCX cuda_ipc flushes an endpoint
+                        // at once, while its copy is still running on the
+                        // GPU), the put's own request does.
                         o.shared = Some(f.clone());
                         o.flushing = true;
                     } // else: flushed on its own once locally complete
@@ -1626,7 +1628,10 @@ impl State {
         while i < self.inflight.len() {
             let o = &mut self.inflight[i];
             let st = match &o.shared {
-                Some(f) => f.borrow_mut().poll(),
+                Some(f) => match o.req.test() {
+                    Some(Ok(())) => f.borrow_mut().poll(),
+                    other => other,
+                },
                 None => o.req.test(),
             };
             match st {

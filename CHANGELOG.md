@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Fixes:
+
+- Puts (and `put_signal`) now complete only after their own UCX request has,
+  not only after the endpoint flush they share. UCX's cuda_ipc transport
+  flushes an endpoint at once (`ep_flush` is `uct_base_ep_flush`) while its
+  copy is still running on the GPU, so over cuda_ipc a put could report
+  completion, and `put_signal` send its message, before the bytes were in the
+  peer's memory. Two ranks on one host, 2x A40, UCX 1.20,
+  `UCX_TLS=cuda_ipc,cuda_copy,tcp,self`: 4 MiB `put_signal`, data stale when
+  the signal arrived in 173 of 200 iterations before, 0 after (16 KiB and
+  1 MiB: 0 both); a 4 MiB put now takes 0.32 ms (13 GB/s) instead of
+  "completing" in 0.05 ms. Paths without cuda_ipc are unchanged.
+
 ## 0.1.9
 
 Fixes:
