@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+Examples:
+
+- `python/put_chain_streams.py`: `put_chain` driven by CUDA streams. The
+  sender's stream rings a doorbell with `cuStreamWriteValue32`, the
+  receiver's stream waits for the flag with `cuStreamWaitValue32` and opens
+  the gate for the next iteration; control words are pinned host memory, one
+  u32 per (peer, phase). Driver API through ctypes, no torch. It checks the
+  first and last word of every iteration on the GPU side and exits 1 on a
+  stale one: 2x A40, 200 iterations, 0 stale with 0.1.10 over cuda_ipc and
+  without it (16 KiB to 4 MiB, one and two receivers); 0.1.9 over cuda_ipc
+  fails it (14 of 200 at 1 MiB, about half at 4 MiB).
+
 ## 0.1.10
 
 Fixes:
@@ -9,7 +23,7 @@ Fixes:
   flushes an endpoint at once (`ep_flush` is `uct_base_ep_flush`) while its
   copy is still running on the GPU, so over cuda_ipc a put could report
   completion, and `put_signal` send its message, before the bytes were in the
-  peer's memory. Two ranks on one host, 2x A40, UCX 1.20,
+  peer's memory (UCX 1.16 to 1.20). Two ranks on one host, 2x A40, UCX 1.16,
   `UCX_TLS=cuda_ipc,cuda_copy,tcp,self`: 4 MiB `put_signal`, data stale when
   the signal arrived in 173 of 200 iterations before, 0 after (16 KiB and
   1 MiB: 0 both); a 4 MiB put now takes 0.32 ms (13 GB/s) instead of
