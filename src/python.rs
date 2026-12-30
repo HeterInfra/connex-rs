@@ -642,6 +642,9 @@ impl PyEngine {
     /// `arm_timeout_ms` bounds the doorbell wait, `timeout_ms` each RMA and
     /// the gate wait. A put from GPU memory smaller than UCX_ZCOPY_THRESH
     /// (4096 by default) fails with an error instead of crashing in UCX.
+    /// Over cuda_ipc, finish one transfer with each peer and region before
+    /// a stream of the same process parks in cuStreamWaitValue32: the first
+    /// cuda_ipc copy to a peer can be held behind such a parked stream.
     #[pyo3(signature = (remote_url, doorbell, doorbell_val, gate, gate_val, src_ptr, dst_ptr,
                         length, flag, flag_val, queue=0, timeout_ms=None, cancel=0,
                         arm_timeout_ms=None))]

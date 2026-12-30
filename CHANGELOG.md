@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+Docs:
+
+- `put_chain`: over cuda_ipc, finish one transfer with each peer and region
+  before a stream of the same process parks in `cuStreamWaitValue32`. In one
+  application (4 ranks on 4x A40 in one host, UCX 1.16) the first cuda_ipc
+  copy to a peer was held behind such a parked stream until the stream was
+  released; every later transfer ran correctly with the stream wait. Minimal
+  two-rank repros did not hang (A40, A100, L40S; UCX 1.16 and 1.21).
+
 Examples:
 
 - `python/put_chain_streams.py`: `put_chain` driven by CUDA streams. The
