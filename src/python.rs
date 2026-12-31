@@ -22,7 +22,9 @@
 // pyo3 0.22 #[pymethods] expands to an Into<PyErr> on PyResult (clippy false positive).
 #![allow(clippy::useless_conversion)]
 
-use crate::engine::{Completion, Engine, EngineConfig, PeerUrl, Target};
+use crate::engine::{
+    AllToAllV, CollWork, Completion, Engine, EngineConfig, Group, PeerUrl, Target,
+};
 use crate::{now_ns, Endpoint, Error, Event, Heartbeat, LogicalId};
 use pyo3::exceptions::{PyConnectionError, PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
@@ -310,6 +312,82 @@ impl PyTransfer {
             Some(Ok(())) => Ok(true),
             Some(Err(e)) => Err(to_py(e)),
         }
+    }
+}
+
+/// A fixed-membership group (Engine.group). Ranks are the sort order of
+/// the members' logical ids, the same on every member.
+#[pyclass(frozen, name = "Group")]
+struct PyGroup {
+    g: Arc<Group>,
+}
+
+#[pymethods]
+impl PyGroup {
+    #[getter]
+    fn rank(&self) -> usize {
+        self.g.rank()
+    }
+    #[getter]
+    fn size(&self) -> usize {
+        self.g.size()
+    }
+    #[getter]
+    fn id(&self) -> u64 {
+        self.g.id()
+    }
+    /// Member URLs in rank order.
+    #[getter]
+    fn members(&self) -> Vec<String> {
+        self.g.member_urls()
+    }
+    /// Collectives issued on this group so far.
+    #[getter]
+    fn issued(&self) -> u64 {
+        self.g.issued()
+    }
+    /// True after a collective failed: later collectives raise at once.
+    #[getter]
+    fn broken(&self) -> bool {
+        self.g.is_broken()
+    }
+    /// Refuse further collectives (abort). A running one ends at its
+    /// deadline or completes.
+    fn abort(&self) {
+        self.g.mark_broken();
+    }
+}
+
+/// Handle of a running collective.
+#[pyclass(frozen, name = "CollWork")]
+struct PyCollWork {
+    w: Arc<CollWork>,
+}
+
+#[pymethods]
+impl PyCollWork {
+    fn done(&self) -> bool {
+        self.w.done.is_done()
+    }
+    /// Waits (GIL released). Returns True when done; raises on failure;
+    /// False when `timeout_ms` passed first.
+    #[pyo3(signature = (timeout_ms=None))]
+    fn wait(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<bool> {
+        let c = self.w.done.clone();
+        match py.allow_threads(move || c.wait(ms(timeout_ms))) {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err(e)) => Err(to_py(e)),
+        }
+    }
+    /// Bytes received from each rank (after a successful wait).
+    fn recv_sizes(&self) -> Option<Vec<u64>> {
+        self.w.recv_sizes()
+    }
+    /// Sequence number of this collective in its group.
+    #[getter]
+    fn seq(&self) -> u64 {
+        self.w.seq
     }
 }
 
@@ -743,6 +821,97 @@ impl PyEngine {
         }
     }
 
+    /// The group of `urls` (member URLs in any order, this engine's
+    /// included). No traffic: connections open on first use.
+    fn group(&self, urls: Vec<String>) -> PyResult<PyGroup> {
+        let g = self.e.group(&urls).map_err(to_py)?;
+        Ok(PyGroup { g: Arc::new(g) })
+    }
+
+    /// Variable all-to-all over `group` (sizes and displacements in bytes,
+    /// indexed by rank): send_sizes[j] bytes at send_ptr + send_displs[j]
+    /// go to rank j, rank j's slice lands at recv_ptr + recv_displs[j].
+    /// Displacements default to contiguous in rank order. Without
+    /// `recv_sizes` the sizes are exchanged first (one 8-byte message per
+    /// peer); every slice must fit in `recv_cap` bytes. Host or GPU memory,
+    /// no registration; both buffers must stay valid and the send buffer
+    /// unmodified until the returned CollWork completes (and, if it fails,
+    /// until the engine closes: a canceled receive may still be written).
+    /// `copy_self` copies this rank's own slice with a host memcpy: turn it
+    /// off for GPU memory and copy that slice on the device. Every member
+    /// must issue the same collectives in the same order. A failure breaks
+    /// the group (later collectives raise): create a new group.
+    #[pyo3(signature = (group, send_ptr, send_sizes, recv_ptr, recv_cap, recv_sizes=None,
+                        send_displs=None, recv_displs=None, copy_self=true, timeout_ms=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn all_to_all_v(
+        &self,
+        group: &PyGroup,
+        send_ptr: u64,
+        send_sizes: Vec<u64>,
+        recv_ptr: u64,
+        recv_cap: u64,
+        recv_sizes: Option<Vec<u64>>,
+        send_displs: Option<Vec<u64>>,
+        recv_displs: Option<Vec<u64>>,
+        copy_self: bool,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<PyCollWork> {
+        let w = self
+            .e
+            .all_to_all_v(
+                &group.g,
+                AllToAllV {
+                    send: send_ptr,
+                    send_sizes,
+                    send_displs,
+                    recv: recv_ptr,
+                    recv_cap,
+                    recv_sizes,
+                    recv_displs,
+                    copy_self,
+                    timeout: ms(timeout_ms),
+                },
+            )
+            .map_err(to_py)?;
+        Ok(PyCollWork { w })
+    }
+
+    /// All-to-all with `size` bytes per rank pair (contiguous slices, no
+    /// count exchange). Same buffer rules as all_to_all_v.
+    #[pyo3(signature = (group, send_ptr, recv_ptr, size, copy_self=true, timeout_ms=None))]
+    fn all_to_all(
+        &self,
+        group: &PyGroup,
+        send_ptr: u64,
+        recv_ptr: u64,
+        size: u64,
+        copy_self: bool,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<PyCollWork> {
+        let n = group.g.size();
+        let cap = size
+            .checked_mul(n as u64)
+            .ok_or_else(|| PyValueError::new_err("size * group size overflows"))?;
+        let w = self
+            .e
+            .all_to_all_v(
+                &group.g,
+                AllToAllV {
+                    send: send_ptr,
+                    send_sizes: vec![size; n],
+                    recv: recv_ptr,
+                    recv_cap: cap,
+                    recv_sizes: Some(vec![size; n]),
+                    copy_self,
+                    timeout: ms(timeout_ms),
+                    ..Default::default()
+                },
+            )
+            .map_err(to_py)?;
+        Ok(PyCollWork { w })
+    }
+
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let e = self.e.clone();
         let s = py.allow_threads(move || e.stats());
@@ -769,6 +938,10 @@ impl PyEngine {
         d.set_item("op_timeouts", s.op_timeouts)?;
         d.set_item("wakeups", s.wakeups)?;
         d.set_item("stall_dumps", s.stall_dumps)?;
+        d.set_item("colls", s.colls)?;
+        d.set_item("coll_failures", s.coll_failures)?;
+        d.set_item("coll_msgs", s.coll_msgs)?;
+        d.set_item("colls_running", s.colls_running)?;
         Ok(d)
     }
 
@@ -826,6 +999,8 @@ fn connex_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEndpoint>()?;
     m.add_class::<PyEngine>()?;
     m.add_class::<PyTransfer>()?;
+    m.add_class::<PyGroup>()?;
+    m.add_class::<PyCollWork>()?;
     m.add_function(wrap_pyfunction!(py_now_ns, m)?)?;
     Ok(())
 }
