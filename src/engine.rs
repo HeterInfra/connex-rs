@@ -161,6 +161,8 @@ pub struct EngineStats {
     pub invalidations: u64,
     pub op_timeouts: u64,
     pub wakeups: u64,
+    /// State dumps written by CONNEX_RS_STALL_DUMP_S.
+    pub stall_dumps: u64,
 }
 
 // ------------------------------------------------------------- completions
@@ -322,6 +324,10 @@ enum Cmd {
     Stats {
         out: mpsc::Sender<EngineStats>,
     },
+    /// Text dump of the progress thread's state (Engine::debug_dump).
+    Dump {
+        out: mpsc::Sender<String>,
+    },
     /// Test hook: panics the progress thread.
     TestPanic,
 }
@@ -340,6 +346,46 @@ struct Shared {
     wakeups: AtomicU64,
     /// The progress thread panicked: nothing will answer any more.
     dead: Arc<AtomicBool>,
+    /// Progress-loop passes, the now_ns() at the start of the current pass
+    /// and the step the thread is in (SITE_*): readable without the
+    /// progress thread's help (Engine::progress_state), so a thread stuck
+    /// inside a UCX or CUDA call still shows where.
+    loops: AtomicU64,
+    loop_ns: AtomicU64,
+    site: AtomicU64,
+}
+
+const SITE_NAMES: [&str; 9] = [
+    "start",
+    "ucp_worker_progress",
+    "commands",
+    "events",
+    "inflight",
+    "chains",
+    "flush",
+    "unregister",
+    "sleep",
+];
+const SITE_PROGRESS: u64 = 1;
+const SITE_CMDS: u64 = 2;
+const SITE_EVENTS: u64 = 3;
+const SITE_INFLIGHT: u64 = 4;
+const SITE_CHAINS: u64 = 5;
+const SITE_FLUSH: u64 = 6;
+const SITE_UNREG: u64 = 7;
+const SITE_SLEEP: u64 = 8;
+
+/// Where the progress thread is, read without its help.
+#[derive(Clone, Debug)]
+pub struct ProgressState {
+    /// Progress-loop passes so far (stops moving when the thread is stuck).
+    pub loops: u64,
+    /// Step of the current pass (ucp_worker_progress, chains, sleep, ...).
+    pub site: &'static str,
+    /// Nanoseconds since the current pass started.
+    pub pass_ns: u64,
+    /// The thread has exited (shutdown or panic).
+    pub stopped: bool,
 }
 
 impl Shared {
@@ -430,6 +476,9 @@ impl Engine {
             msgs_cv: Condvar::new(),
             wakeups: AtomicU64::new(0),
             dead: Arc::new(AtomicBool::new(false)),
+            loops: AtomicU64::new(0),
+            loop_ns: AtomicU64::new(crate::now_ns()),
+            site: AtomicU64::new(0),
         });
         let (tx, rx) = mpsc::channel();
         let sh = shared.clone();
@@ -778,6 +827,47 @@ impl Engine {
         s
     }
 
+    /// Text dump of the progress thread's state: armed chains per queue
+    /// (stage, time in it, doorbell word), in-flight RMAs (age, flush
+    /// state), rkey waits, pending flushes and endpoint counters. Answered
+    /// by the progress thread; if it does not answer within `timeout`, the
+    /// result says so and gives `progress_state()` instead (a thread stuck
+    /// inside a UCX or CUDA call cannot answer). For debugging: the format
+    /// is not stable.
+    pub fn debug_dump(&self, timeout: Duration) -> String {
+        let (tx, rx) = mpsc::channel();
+        self.shared.push(Cmd::Dump { out: tx });
+        match rx.recv_timeout(timeout) {
+            Ok(s) => s,
+            Err(_) => {
+                let p = self.progress_state();
+                format!(
+                    "connex-rs {}: progress thread did not answer within {:?}; \
+                     loops {}, in {} for {:.1} ms, stopped {}\n",
+                    self.url,
+                    timeout,
+                    p.loops,
+                    p.site,
+                    p.pass_ns as f64 / 1e6,
+                    p.stopped
+                )
+            }
+        }
+    }
+
+    /// Where the progress thread is (loop passes, current step, time in
+    /// the current pass), read without its help.
+    pub fn progress_state(&self) -> ProgressState {
+        let sh = &self.shared;
+        let site = sh.site.load(Ordering::Relaxed) as usize;
+        ProgressState {
+            loops: sh.loops.load(Ordering::Relaxed),
+            site: SITE_NAMES.get(site).copied().unwrap_or("?"),
+            pass_ns: crate::now_ns().saturating_sub(sh.loop_ns.load(Ordering::Relaxed)),
+            stopped: sh.closed.load(Ordering::SeqCst) || sh.dead.load(Ordering::SeqCst),
+        }
+    }
+
     /// Test hook: makes the progress thread panic (checks that callers
     /// are answered instead of waiting forever).
     #[doc(hidden)]
@@ -863,6 +953,10 @@ struct Inflight {
     /// own `req`.
     shared: Option<Rc<RefCell<SharedFlush>>>,
     done: Arc<Completion>,
+    /// When it was posted (state dumps).
+    posted: Instant,
+    /// Already reported by a stall dump.
+    dumped: bool,
 }
 
 /// One endpoint flush covering every put posted to the peer before it.
@@ -975,6 +1069,11 @@ struct Chain {
     /// Next gate read not before this; current backoff.
     gate_next: Instant,
     gate_backoff: Duration,
+    /// Stage seen at the last step and since when (state dumps).
+    seen_stage: u8,
+    stage_at: Instant,
+    /// Already reported by a stall dump.
+    dumped: bool,
 }
 
 impl Chain {
@@ -1024,6 +1123,8 @@ struct State {
     rdma: bool,
     /// [`State::teardown`] ran.
     torn_down: bool,
+    /// Logical id (state dumps).
+    name: String,
 }
 
 /// A panic in the progress thread unwinds through here: the teardown still
@@ -1101,6 +1202,7 @@ fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cud
         gpu_rma_min: crate::gpu_rma_min(),
         rdma: false,
         torn_down: false,
+        name: cfg.id.to_string(),
     };
     st.rdma = st.ep.is_rdma() && std::env::var_os("CONNEX_RS_CHAIN_SERIAL").is_none();
     let spin = cfg.spin;
@@ -1109,14 +1211,45 @@ fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cud
         .map(|h| h.interval.min(h.timeout / 4))
         .unwrap_or(Duration::from_millis(100));
     let mut last_work = Instant::now();
+    // CONNEX_RS_STALL_DUMP_S=<seconds>: write a state dump to stderr when
+    // an RMA or a chain step has made no progress for that long.
+    let stall_dump = std::env::var("CONNEX_RS_STALL_DUMP_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(Duration::from_secs_f64);
+    let mut stall_check = Instant::now();
+    let at = |site: u64| sh.site.store(site, Ordering::Relaxed);
     while !sh.stop.load(Ordering::SeqCst) {
+        sh.loops.fetch_add(1, Ordering::Relaxed);
+        sh.loop_ns.store(crate::now_ns(), Ordering::Relaxed);
+        at(SITE_PROGRESS);
         let mut work = st.ep.progress() > 0;
+        at(SITE_CMDS);
         work |= st.drain_cmds();
+        at(SITE_EVENTS);
         work |= st.drain_events();
+        at(SITE_INFLIGHT);
         work |= st.check_inflight();
+        at(SITE_CHAINS);
         work |= st.check_chains();
+        at(SITE_FLUSH);
         st.flush_batch(); // puts the chains just posted
+        at(SITE_UNREG);
         st.check_unreg();
+        if let Some(limit) = stall_dump {
+            if stall_check.elapsed() >= Duration::from_millis(100) {
+                stall_check = Instant::now();
+                if st.mark_stalled(limit) {
+                    st.stats.stall_dumps += 1;
+                    eprintln!(
+                        "CONNEX_RS_STALL_DUMP (no progress for {limit:?})\n{}",
+                        st.dump()
+                    );
+                }
+            }
+        }
+        at(SITE_SLEEP);
         if work {
             last_work = Instant::now();
             continue;
@@ -1210,7 +1343,7 @@ fn fail_cmd(c: Cmd, e: Error) {
         | Cmd::Chain { done, .. }
         | Cmd::Connect { done, .. }
         | Cmd::Disconnect { done, .. } => done.set(Err(e)),
-        Cmd::Stats { .. } | Cmd::TestPanic => {}
+        Cmd::Stats { .. } | Cmd::Dump { .. } | Cmd::TestPanic => {}
     }
 }
 
@@ -1391,6 +1524,9 @@ impl State {
                     gate_since: None,
                     gate_next: Instant::now(),
                     gate_backoff: GATE_POLL_MIN,
+                    seen_stage: 0,
+                    stage_at: Instant::now(),
+                    dumped: false,
                 });
             }
             Cmd::Msg { to, data, done } => {
@@ -1418,6 +1554,9 @@ impl State {
                 s.remote_rkeys = self.remote.values().map(|p| p.regions.len()).sum();
                 s.inflight = self.inflight.len();
                 let _ = out.send(s);
+            }
+            Cmd::Dump { out } => {
+                let _ = out.send(self.dump());
             }
         }
     }
@@ -1540,6 +1679,8 @@ impl State {
                     await_flush: w.is_put,
                     shared: None,
                     done: w.done,
+                    posted: Instant::now(),
+                    dumped: false,
                 })
             }
             Err(e) => {
@@ -1747,7 +1888,13 @@ impl State {
         for q in chains.values_mut() {
             while let Some(c) = q.front_mut() {
                 match self.step_chain(c) {
-                    None => break,
+                    None => {
+                        if c.stage != c.seen_stage {
+                            c.seen_stage = c.stage;
+                            c.stage_at = Instant::now();
+                        }
+                        break;
+                    }
                     Some(r) => {
                         let c = q.pop_front().unwrap();
                         c.done.set(r);
@@ -2026,6 +2173,8 @@ impl State {
                 await_flush: false,
                 shared: None,
                 done: done.clone(),
+                posted: Instant::now(),
+                dumped: false,
             });
             if i == n - 1 {
                 return Some(done);
@@ -2056,6 +2205,163 @@ impl State {
         };
         self.start_rma(peer, w);
         done
+    }
+
+    /// Marks RMAs and chain steps without progress for `limit` as reported;
+    /// true when there was a new one. A chain waiting for its doorbell (not
+    /// yet rung) or for the peer's gate is waiting on the application, not
+    /// stalled.
+    fn mark_stalled(&mut self, limit: Duration) -> bool {
+        let mut new = false;
+        for o in self.inflight.iter_mut() {
+            if !o.dumped && o.posted.elapsed() >= limit {
+                o.dumped = true;
+                new = true;
+            }
+        }
+        for q in self.chains.values_mut() {
+            if let Some(c) = q.front_mut() {
+                if c.dumped || c.stage_at.elapsed() < limit || c.stage == 1 {
+                    continue;
+                }
+                if c.stage == 0 {
+                    if c.spec.doorbell == 0 {
+                        continue;
+                    }
+                    let v = unsafe { std::ptr::read_volatile(c.spec.doorbell as *const u32) };
+                    if !reached(v, c.spec.doorbell_val) || c.canceled(v) {
+                        continue;
+                    }
+                }
+                c.dumped = true;
+                new = true;
+            }
+        }
+        new
+    }
+
+    /// Text state dump (Engine::debug_dump, CONNEX_RS_STALL_DUMP_S).
+    fn dump(&self) -> String {
+        use std::fmt::Write;
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let mut o = String::new();
+        let _ = writeln!(
+            o,
+            "connex-rs state {} pid {} loops {} rdma {} gpu_rma_min {}",
+            self.name,
+            std::process::id(),
+            self.sh.loops.load(Ordering::Relaxed),
+            self.rdma,
+            self.gpu_rma_min
+        );
+        let nchains: usize = self.chains.values().map(|q| q.len()).sum();
+        let _ = writeln!(o, "chains: {} queues, {} armed", self.chains.len(), nchains);
+        let mut queues: Vec<_> = self.chains.iter().collect();
+        queues.sort_by_key(|(q, _)| **q);
+        for (q, cs) in queues {
+            for (i, c) in cs.iter().enumerate() {
+                if i == 8 {
+                    let _ = writeln!(o, "  q={q} ... {} more", cs.len() - 8);
+                    break;
+                }
+                let sp = &c.spec;
+                let stage = match c.stage {
+                    0 => "doorbell",
+                    1 => "gate",
+                    2 => "data",
+                    3 => "readback",
+                    4 => "flag",
+                    FENCED => "fenced",
+                    _ => "done",
+                };
+                let db = if sp.doorbell != 0 {
+                    let v = unsafe { std::ptr::read_volatile(sp.doorbell as *const u32) };
+                    format!("{:#x}={v}/{}", sp.doorbell, sp.doorbell_val)
+                } else {
+                    "-".into()
+                };
+                let cur = match &c.cur {
+                    None => "none",
+                    Some(d) if d.is_done() => "done",
+                    Some(_) => "pending",
+                };
+                let fdone = c.fenced.iter().filter(|d| d.is_done()).count();
+                let _ =
+                    writeln!(
+                    o,
+                    "  q={q} #{i} peer={} stage={stage} armed={:.1}ms in_stage={:.1}ms cur={cur} \
+                     fenced={fdone}/{} doorbell={db} gate={:#x}>={} flag={:#x}<-{} src={:#x} \
+                     dst={:#x} len={}",
+                    c.peer,
+                    ms(c.armed.elapsed()),
+                    if i == 0 { ms(c.stage_at.elapsed()) } else { 0.0 },
+                    c.fenced.len(),
+                    sp.gate,
+                    sp.gate_val,
+                    sp.flag,
+                    sp.flag_val,
+                    sp.src,
+                    sp.dst,
+                    sp.len
+                );
+            }
+        }
+        let _ = writeln!(o, "inflight: {}", self.inflight.len());
+        for f in &self.inflight {
+            let shared = match &f.shared {
+                None => "none",
+                Some(s) => match &s.borrow().res {
+                    None => "pending",
+                    Some(Ok(())) => "ok",
+                    Some(Err(_)) => "err",
+                },
+            };
+            let _ = writeln!(
+                o,
+                "  peer={} {} local={:#x} region={:#x} len={} age={:.1}ms deadline_in={:.1}ms \
+                 flushing={} await_flush={} shared_flush={shared} signal={}",
+                f.peer,
+                if f.is_put { "put" } else { "get" },
+                f.local,
+                f.base,
+                f.len,
+                ms(f.posted.elapsed()),
+                ms(f.deadline.saturating_duration_since(Instant::now())),
+                f.flushing,
+                f.await_flush,
+                f.signal.is_some()
+            );
+        }
+        let mut peers: Vec<_> = self.remote.iter().collect();
+        peers.sort_by(|a, b| a.0.cmp(b.0));
+        for (id, p) in peers {
+            let _ = writeln!(
+                o,
+                "peer {id}: connected={} up={} regions={} rkey_waiting={} requested={}",
+                self.ep.is_connected(id),
+                self.up.contains(id),
+                p.regions.len(),
+                p.waiting.len(),
+                p.requested.len()
+            );
+        }
+        let _ = writeln!(
+            o,
+            "need_flush={} flushes={} orphans={} pending_up={} unreg={}",
+            self.need_flush.len(),
+            self.flushes.len(),
+            self.orphans.len(),
+            self.pending_up.len(),
+            self.unreg.len()
+        );
+        let s = &self.stats;
+        let _ = writeln!(
+            o,
+            "rma_ok={} rma_err={} rkey_fetches={} op_timeouts={} invalidations={} stall_dumps={}",
+            s.rma_ok, s.rma_err, s.rkey_fetches, s.op_timeouts, s.invalidations, s.stall_dumps
+        );
+        let _ = writeln!(o, "ep {:?}", self.ep.stats());
+        o
     }
 
     fn check_unreg(&mut self) {

@@ -764,6 +764,34 @@ impl PyEngine {
         d.set_item("invalidations", s.invalidations)?;
         d.set_item("op_timeouts", s.op_timeouts)?;
         d.set_item("wakeups", s.wakeups)?;
+        d.set_item("stall_dumps", s.stall_dumps)?;
+        Ok(d)
+    }
+
+    /// Text dump of the progress thread's state for debugging (format not
+    /// stable): armed chains per queue with their stage, time in it and
+    /// doorbell word, in-flight RMAs with age and flush state, rkey waits,
+    /// counters. If the progress thread does not answer within
+    /// `timeout_ms` (it is stuck inside a UCX or CUDA call), says so and
+    /// gives progress_state() instead. Setting CONNEX_RS_STALL_DUMP_S=<s>
+    /// before the engine starts writes this dump to stderr when an RMA or
+    /// a chain step has made no progress for that long.
+    #[pyo3(signature = (timeout_ms=2000))]
+    fn debug_dump(&self, py: Python<'_>, timeout_ms: u64) -> String {
+        let e = self.e.clone();
+        py.allow_threads(move || e.debug_dump(Duration::from_millis(timeout_ms)))
+    }
+
+    /// Where the progress thread is, read without its help: loops (passes
+    /// so far; stops moving when it is stuck), site (step of the current
+    /// pass), pass_ns (time in the current pass), stopped.
+    fn progress_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let p = self.e.progress_state();
+        let d = PyDict::new_bound(py);
+        d.set_item("loops", p.loops)?;
+        d.set_item("site", p.site)?;
+        d.set_item("pass_ns", p.pass_ns)?;
+        d.set_item("stopped", p.stopped)?;
         Ok(d)
     }
 

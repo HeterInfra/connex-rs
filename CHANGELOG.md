@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+Debugging:
+
+- `Engine.debug_dump(timeout_ms=2000)` (Rust `Engine::debug_dump`): a text
+  dump of the progress thread's state, answered by that thread: armed chains
+  per queue with their stage (doorbell, gate, data, readback, flag), time in
+  that stage and the current doorbell word; in-flight RMAs with their age
+  and flush state; rkey waits per peer; pending flushes and counters. If the
+  thread does not answer in time (stuck inside a UCX or CUDA call), the
+  result says so instead. The format is not stable.
+- `Engine.progress_state()`: loop passes, the step of the current pass
+  (`ucp_worker_progress`, `chains`, `sleep`, ...) and the time spent in it,
+  read without the progress thread's help, so it works when the thread is
+  stuck. Gate-open-to-flag latency is unchanged (median 95 to 100 us before
+  and after on TCP loopback).
+- `CONNEX_RS_STALL_DUMP_S=<seconds>` (read when the engine starts): the
+  progress thread writes a `CONNEX_RS_STALL_DUMP` to stderr when an RMA or
+  a chain step has made no progress for that long, once per stuck item. A
+  chain waiting for its doorbell or for the peer's gate is not a stall.
+  `stats()["stall_dumps"]` counts the dumps. `python/test_stall_dump.py`
+  stops a peer process and checks the dump.
+
 Docs:
 
 - `put_chain`: over cuda_ipc, finish one transfer with each peer and region
