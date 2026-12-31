@@ -642,13 +642,6 @@ impl PyEngine {
     /// `arm_timeout_ms` bounds the doorbell wait, `timeout_ms` each RMA and
     /// the gate wait. A put from GPU memory smaller than UCX_ZCOPY_THRESH
     /// (4096 by default) fails with an error instead of crashing in UCX.
-    /// Over cuda_ipc, finish one transfer with each peer and region before
-    /// a stream of the same process parks in cuStreamWaitValue32: the first
-    /// cuda_ipc copy to a peer can be held behind such a parked stream.
-    /// Into GPU memory over TCP (no cuda_ipc, no RDMA) the receiver's
-    /// progress thread copies the data in with CUDA calls; those can block
-    /// while a stream of the receiver is parked in cuStreamWaitValue32, so
-    /// such a receiver should wait on the host instead.
     #[pyo3(signature = (remote_url, doorbell, doorbell_val, gate, gate_val, src_ptr, dst_ptr,
                         length, flag, flag_val, queue=0, timeout_ms=None, cancel=0,
                         arm_timeout_ms=None))]
@@ -768,40 +761,6 @@ impl PyEngine {
         d.set_item("invalidations", s.invalidations)?;
         d.set_item("op_timeouts", s.op_timeouts)?;
         d.set_item("wakeups", s.wakeups)?;
-        d.set_item("stall_dumps", s.stall_dumps)?;
-        Ok(d)
-    }
-
-    /// Text dump of the progress thread's state for debugging (format not
-    /// stable): armed chains per queue with their stage, time in it and
-    /// doorbell word, in-flight RMAs with age and flush state, rkey waits,
-    /// counters. If the progress thread does not answer within
-    /// `timeout_ms` (it is stuck inside a UCX or CUDA call), says so and
-    /// gives progress_state() instead. Setting CONNEX_RS_STALL_DUMP_S=<s>
-    /// before the engine starts writes this dump to stderr when an RMA or
-    /// a chain step has made no progress for that long.
-    #[pyo3(signature = (timeout_ms=2000))]
-    fn debug_dump(&self, py: Python<'_>, timeout_ms: u64) -> String {
-        let e = self.e.clone();
-        py.allow_threads(move || e.debug_dump(Duration::from_millis(timeout_ms)))
-    }
-
-    /// Test hook: the progress thread sleeps `ms` inside a command, as if
-    /// stuck in a blocking call.
-    fn _test_block(&self, ms: u64) {
-        self.e.test_block(std::time::Duration::from_millis(ms));
-    }
-
-    /// Where the progress thread is, read without its help: loops (passes
-    /// so far; stops moving when it is stuck), site (step of the current
-    /// pass), pass_ns (time in the current pass), stopped.
-    fn progress_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let p = self.e.progress_state();
-        let d = PyDict::new_bound(py);
-        d.set_item("loops", p.loops)?;
-        d.set_item("site", p.site)?;
-        d.set_item("pass_ns", p.pass_ns)?;
-        d.set_item("stopped", p.stopped)?;
         Ok(d)
     }
 
