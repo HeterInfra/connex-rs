@@ -1354,7 +1354,8 @@ fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cud
     // TCP the peer's progress thread serves it with a cuda_copy D2H copy and
     // waits for it; behind a stream parked in cuStreamWaitValue32 on the
     // same hardware queue that copy never runs and the peer's thread hangs
-    // (EConnex E1-l4). It also costs a round trip per chain.
+    // (4 ranks, cuda_ipc, receivers parked). It also costs a round trip
+    // per chain.
     st.readback =
         st.ep.is_rdma() || std::env::var("CONNEX_RS_CHAIN_READBACK").is_ok_and(|v| v.trim() == "1");
     let spin = cfg.spin;
