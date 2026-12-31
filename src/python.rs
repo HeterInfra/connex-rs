@@ -645,6 +645,10 @@ impl PyEngine {
     /// Over cuda_ipc, finish one transfer with each peer and region before
     /// a stream of the same process parks in cuStreamWaitValue32: the first
     /// cuda_ipc copy to a peer can be held behind such a parked stream.
+    /// Into GPU memory over TCP (no cuda_ipc, no RDMA) the receiver's
+    /// progress thread copies the data in with CUDA calls; those can block
+    /// while a stream of the receiver is parked in cuStreamWaitValue32, so
+    /// such a receiver should wait on the host instead.
     #[pyo3(signature = (remote_url, doorbell, doorbell_val, gate, gate_val, src_ptr, dst_ptr,
                         length, flag, flag_val, queue=0, timeout_ms=None, cancel=0,
                         arm_timeout_ms=None))]

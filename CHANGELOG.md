@@ -12,12 +12,20 @@ Fixes:
   `CUDA_DEVICE_MAX_CONNECTIONS=8`), the copy never runs and the peer's
   progress thread hangs inside `ucp_worker_progress`, stopping every chain
   of that rank. Seen as a rare combine stall (about once per 1000 layers)
-  in 4 ranks on 4x A40 with cuda_ipc; `CUDA_DEVICE_MAX_CONNECTIONS=32`
-  also removed it. Without RDMA the readback was not needed: a chain's put
+  in 4 ranks on 4x A40 with cuda_ipc, and reproduced by
+  `python/put_chain_streams.py` on 2x A40: with the readback the cuda_ipc
+  chain hangs (also with `CUDA_DEVICE_MAX_CONNECTIONS=32`; the peer's
+  thread blocks in UCX's lazy `cuStreamCreate` for its copy stream),
+  without it all sizes pass with 0 stale words. Without RDMA the readback was not needed: a chain's put
   counts as done only when it is remotely complete (its own request and a
   flush), so the data is in place before the flag is sent. RDMA keeps the
   readback (GPU memory written by the NIC). `CONNEX_RS_CHAIN_READBACK=1`
-  brings it back. Each chain also takes one round trip less.
+  brings it back. Each chain also takes one round trip less (4 MiB over
+  cuda_ipc: 381 us per iteration against 775 us with 0.1.10).
+  Not fixed by this: chains into GPU memory over TCP (no cuda_ipc, no
+  RDMA). There the peer's progress thread copies the data in itself, and
+  it blocks the same way when the receiver parks a stream; such a
+  receiver should wait on the host (now noted in the put_chain docs).
 
 Debugging:
 
