@@ -76,6 +76,9 @@ def sender():
 
 
 def stuck_child():
+    if os.environ.get("TAKE_SIGNAL") == "1":
+        # the application owns the default signal: connex-rs must leave it
+        signal.signal(signal.SIGRTMIN + 7, lambda *_: None)
     import connex_rs
     e = connex_rs.Engine("sd", 2, listen_ip="127.0.0.1")
     e._test_block(2500)
@@ -88,10 +91,27 @@ def stuck_child():
     e.close()
 
 
+def run_stuck(**extra):
+    env = dict(os.environ, CONNEX_RS_STALL_DUMP_S="0.5", **extra)
+    return subprocess.run([sys.executable, __file__, "stuck"], env=env,
+                          capture_output=True, text=True, timeout=60)
+
+
+def stuck_variants():
+    for extra, note in (({"CONNEX_RS_STALL_SIGNAL": "off"}, None),
+                        ({"TAKE_SIGNAL": "1"}, "already has a handler")):
+        r = run_stuck(**extra)
+        assert r.returncode == 0, (extra, r.returncode, r.stderr)
+        err = r.stderr
+        assert "stuck in one pass" in err and "step commands" in err, (extra, err)
+        assert "native stack of tid" not in err, (extra, err)
+        if note:
+            assert note in err, (extra, err)
+    print("OK test_stall_dump signal off / taken")
+
+
 def stuck():
-    env = dict(os.environ, CONNEX_RS_STALL_DUMP_S="0.5")
-    r = subprocess.run([sys.executable, __file__, "stuck"], env=env,
-                       capture_output=True, text=True, timeout=60)
+    r = run_stuck()
     print(r.stderr)
     assert r.returncode == 0, r.returncode
     out = json.loads(r.stdout.strip().splitlines()[-1])
@@ -116,3 +136,4 @@ if __name__ == "__main__":
         os.environ.setdefault("CONNEX_RS_STALL_DUMP_S", "0.5")
         sender()
         stuck()
+        stuck_variants()

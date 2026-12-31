@@ -54,6 +54,10 @@ Debugging:
   thread, and makes the thread print its native stack through a signal
   handler (`SIGRTMIN+7`, `backtrace_symbols_fd`). No ptrace needed. Once per
   stuck pass.
+- `CONNEX_RS_STALL_SIGNAL` picks that signal: a number or `RTMIN+<k>`
+  (default `RTMIN+7`); `off` or `0` turns the stack capture off. If the
+  application already has a handler on the signal, connex-rs leaves it
+  alone, says so on stderr and prints the step line without the stack.
 
 Docs:
 

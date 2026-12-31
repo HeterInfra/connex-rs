@@ -1188,9 +1188,27 @@ fn stall_dump_limit() -> Option<Duration> {
         .map(Duration::from_secs_f64)
 }
 
-/// Signal used to make a stuck progress thread print its own stack.
-fn stack_signal() -> libc::c_int {
-    libc::SIGRTMIN() + 7
+/// Signal used to make a stuck progress thread print its own stack:
+/// CONNEX_RS_STALL_SIGNAL=<n> or RTMIN+<k> (default RTMIN+7); 0 or off
+/// turns the stack capture off (the step line is still printed).
+fn stack_signal() -> Option<libc::c_int> {
+    parse_stack_signal(std::env::var("CONNEX_RS_STALL_SIGNAL").ok().as_deref())
+}
+
+fn parse_stack_signal(v: Option<&str>) -> Option<libc::c_int> {
+    let rtmin = libc::SIGRTMIN();
+    let sig = match v.map(str::trim) {
+        None | Some("") => rtmin + 7,
+        Some("0") | Some("off") | Some("none") => return None,
+        Some(v) => match v
+            .strip_prefix("RTMIN+")
+            .or_else(|| v.strip_prefix("SIGRTMIN+"))
+        {
+            Some(k) => rtmin + k.parse::<libc::c_int>().ok()?,
+            None => v.parse::<libc::c_int>().ok()?,
+        },
+    };
+    (1..=libc::SIGRTMAX()).contains(&sig).then_some(sig)
 }
 
 extern "C" {
@@ -1209,10 +1227,25 @@ extern "C" fn stack_handler(_: libc::c_int) {
     }
 }
 
-fn install_stack_handler() -> bool {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    static OK: AtomicBool = AtomicBool::new(false);
-    ONCE.call_once(|| unsafe {
+/// Installs the stack handler on the configured signal, once per process.
+/// Returns the signal, or None when the capture is off, the value is not
+/// a valid signal, or the application already handles that signal (its
+/// handler is left alone; choose another one with CONNEX_RS_STALL_SIGNAL).
+fn install_stack_handler() -> Option<libc::c_int> {
+    static SIG: std::sync::OnceLock<Option<libc::c_int>> = std::sync::OnceLock::new();
+    *SIG.get_or_init(|| unsafe {
+        let sig = stack_signal()?;
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+            return None;
+        }
+        if old.sa_sigaction != libc::SIG_DFL && old.sa_sigaction != libc::SIG_IGN {
+            eprintln!(
+                "connex-rs: signal {sig} already has a handler; stall stacks are off \
+                 (set CONNEX_RS_STALL_SIGNAL to a free signal)"
+            );
+            return None;
+        }
         // Loads libgcc_s now, outside the signal handler.
         let mut buf = [std::ptr::null_mut::<libc::c_void>(); 4];
         backtrace(buf.as_mut_ptr(), buf.len() as libc::c_int);
@@ -1220,12 +1253,8 @@ fn install_stack_handler() -> bool {
         sa.sa_sigaction = stack_handler as *const () as usize;
         sa.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut sa.sa_mask);
-        OK.store(
-            libc::sigaction(stack_signal(), &sa, std::ptr::null_mut()) == 0,
-            Ordering::SeqCst,
-        );
-    });
-    OK.load(Ordering::SeqCst)
+        (libc::sigaction(sig, &sa, std::ptr::null_mut()) == 0).then_some(sig)
+    })
 }
 
 /// With CONNEX_RS_STALL_DUMP_S set: a side thread that watches the
@@ -1236,7 +1265,7 @@ fn install_stack_handler() -> bool {
 /// (a signal handler running backtrace(); no ptrace needed). Once per
 /// stuck pass.
 fn spawn_stall_watchdog(sh: Arc<Shared>, limit: Duration, name: String) {
-    let have_handler = install_stack_handler();
+    let stack_sig = install_stack_handler();
     let _ = std::thread::Builder::new()
         .name("connex-rs-watch".into())
         .spawn(move || {
@@ -1286,9 +1315,9 @@ fn spawn_stall_watchdog(sh: Arc<Shared>, limit: Duration, name: String) {
                     proc("syscall"),
                 );
                 let pt = sh.pthread.load(Ordering::SeqCst);
-                if have_handler && pt != 0 {
+                if let (Some(sig), true) = (stack_sig, pt != 0) {
                     eprintln!("CONNEX_RS_STALL_DUMP {name}: native stack of tid {tid} follows");
-                    unsafe { libc::pthread_kill(pt as libc::pthread_t, stack_signal()) };
+                    unsafe { libc::pthread_kill(pt as libc::pthread_t, sig) };
                     std::thread::sleep(Duration::from_millis(50));
                     eprintln!("CONNEX_RS_STALL_DUMP {name}: end of stack of tid {tid}");
                 }
@@ -2783,5 +2812,24 @@ mod completion_tests {
         dead.store(true, Ordering::SeqCst);
         assert!(c.is_done());
         assert!(matches!(c.result(), Some(Err(_))));
+    }
+}
+
+#[cfg(test)]
+mod stall_signal_tests {
+    use super::parse_stack_signal;
+
+    #[test]
+    fn parse() {
+        let rtmin = libc::SIGRTMIN();
+        assert_eq!(parse_stack_signal(None), Some(rtmin + 7));
+        assert_eq!(parse_stack_signal(Some("")), Some(rtmin + 7));
+        assert_eq!(parse_stack_signal(Some("off")), None);
+        assert_eq!(parse_stack_signal(Some("0")), None);
+        assert_eq!(parse_stack_signal(Some("RTMIN+3")), Some(rtmin + 3));
+        assert_eq!(parse_stack_signal(Some("SIGRTMIN+2")), Some(rtmin + 2));
+        assert_eq!(parse_stack_signal(Some("12")), Some(12));
+        assert_eq!(parse_stack_signal(Some("999")), None);
+        assert_eq!(parse_stack_signal(Some("x")), None);
     }
 }
