@@ -1,5 +1,85 @@
 # Changelog
 
+## Unreleased
+
+Fixes:
+
+- Put chains on endpoints without RDMA no longer read back the last data
+  word before the flag. The readback was a 4-byte GET of the destination,
+  usually GPU memory. Over TCP the peer's progress thread serves such a GET
+  with a CUDA D2H copy and waits for it; when a stream of that process is
+  parked in `cuStreamWaitValue32` on the same hardware queue (default
+  `CUDA_DEVICE_MAX_CONNECTIONS=8`), the copy never runs and the peer's
+  progress thread hangs inside `ucp_worker_progress`, stopping every chain
+  of that rank. Seen as a rare combine stall (about once per 1000 layers)
+  in 4 ranks on 4x A40 with cuda_ipc, and reproduced by
+  `python/put_chain_streams.py` on 2x A40: with the readback the cuda_ipc
+  chain hangs (also with `CUDA_DEVICE_MAX_CONNECTIONS=32`; the peer's
+  thread blocks in UCX's lazy `cuStreamCreate` for its copy stream),
+  without it all sizes pass with 0 stale words. Without RDMA the readback was not needed: a chain's put
+  counts as done only when it is remotely complete (its own request and a
+  flush), so the data is in place before the flag is sent. RDMA keeps the
+  readback (GPU memory written by the NIC). `CONNEX_RS_CHAIN_READBACK=1`
+  brings it back. Each chain also takes one round trip less (4 MiB over
+  cuda_ipc: 381 us per iteration against 775 us with 0.1.10).
+  Not fixed by this: chains into GPU memory over TCP (no cuda_ipc, no
+  RDMA). There the peer's progress thread copies the data in itself, and
+  it blocks the same way when the receiver parks a stream; such a
+  receiver should wait on the host (now noted in the put_chain docs).
+
+Debugging:
+
+- `Engine.debug_dump(timeout_ms=2000)` (Rust `Engine::debug_dump`): a text
+  dump of the progress thread's state, answered by that thread: armed chains
+  per queue with their stage (doorbell, gate, data, readback, flag), time in
+  that stage and the current doorbell word; in-flight RMAs with their age
+  and flush state; rkey waits per peer; pending flushes and counters. If the
+  thread does not answer in time (stuck inside a UCX or CUDA call), the
+  result says so instead. The format is not stable.
+- `Engine.progress_state()`: loop passes, the step of the current pass
+  (`ucp_worker_progress`, `chains`, `sleep`, ...) and the time spent in it,
+  read without the progress thread's help, so it works when the thread is
+  stuck. Gate-open-to-flag latency is unchanged (median 95 to 100 us before
+  and after on TCP loopback).
+- `CONNEX_RS_STALL_DUMP_S=<seconds>` (read when the engine starts): the
+  progress thread writes a `CONNEX_RS_STALL_DUMP` to stderr when an RMA or
+  a chain step has made no progress for that long, once per stuck item. A
+  chain waiting for its doorbell or for the peer's gate is not a stall.
+  `stats()["stall_dumps"]` counts the dumps. `python/test_stall_dump.py`
+  stops a peer process and checks the dump.
+- With `CONNEX_RS_STALL_DUMP_S` set, a side thread also watches the progress
+  loop from outside. When one pass of the loop lasts that long (the thread
+  is stuck inside a UCX, CUDA or system call, so its own dump cannot run),
+  it prints the step, the kernel state, wait channel and syscall of the
+  thread, and makes the thread print its native stack through a signal
+  handler (`SIGRTMIN+7`, `backtrace_symbols_fd`). No ptrace needed. Once per
+  stuck pass.
+- `CONNEX_RS_STALL_SIGNAL` picks that signal: a number or `RTMIN+<k>`
+  (default `RTMIN+7`); `off` or `0` turns the stack capture off. If the
+  application already has a handler on the signal, connex-rs leaves it
+  alone, says so on stderr and prints the step line without the stack.
+
+Docs:
+
+- `put_chain`: over cuda_ipc, finish one transfer with each peer and region
+  before a stream of the same process parks in `cuStreamWaitValue32`. In one
+  application (4 ranks on 4x A40 in one host, UCX 1.16) the first cuda_ipc
+  copy to a peer was held behind such a parked stream until the stream was
+  released; every later transfer ran correctly with the stream wait. Minimal
+  two-rank repros did not hang (A40, A100, L40S; UCX 1.16 and 1.21).
+
+Examples:
+
+- `python/put_chain_streams.py`: `put_chain` driven by CUDA streams. The
+  sender's stream rings a doorbell with `cuStreamWriteValue32`, the
+  receiver's stream waits for the flag with `cuStreamWaitValue32` and opens
+  the gate for the next iteration; control words are pinned host memory, one
+  u32 per (peer, phase). Driver API through ctypes, no torch. It checks the
+  first and last word of every iteration on the GPU side and exits 1 on a
+  stale one: 2x A40, 200 iterations, 0 stale with 0.1.10 over cuda_ipc and
+  without it (16 KiB to 4 MiB, one and two receivers); 0.1.9 over cuda_ipc
+  fails it (14 of 200 at 1 MiB, about half at 4 MiB).
+
 ## 0.1.10
 
 Fixes:
@@ -9,7 +89,7 @@ Fixes:
   flushes an endpoint at once (`ep_flush` is `uct_base_ep_flush`) while its
   copy is still running on the GPU, so over cuda_ipc a put could report
   completion, and `put_signal` send its message, before the bytes were in the
-  peer's memory. Two ranks on one host, 2x A40, UCX 1.20,
+  peer's memory (UCX 1.16 to 1.20). Two ranks on one host, 2x A40, UCX 1.16,
   `UCX_TLS=cuda_ipc,cuda_copy,tcp,self`: 4 MiB `put_signal`, data stale when
   the signal arrived in 173 of 200 iterations before, 0 after (16 KiB and
   1 MiB: 0 both); a 4 MiB put now takes 0.32 ms (13 GB/s) instead of
