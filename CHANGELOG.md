@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+Collectives (first step of HeterInfra/connex#43):
+
+- `Engine::group` / `Engine.group(urls)`: a fixed-membership group. Ranks
+  are the sort order of the members' logical ids, the same on every member
+  without a coordinator; each collective takes the next per-group sequence
+  number, carried in the tag of each of its messages.
+- `all_to_all_v` and `all_to_all`: one engine command per collective; the
+  progress thread posts every per-peer receive and send as UCX tagged
+  messages from the caller's host or GPU memory (no registration, no
+  remote address exchange). Receive sizes are exchanged first (one 8-byte
+  message per peer) unless the caller passes them. Zero sizes post
+  nothing; a message of the wrong size, a peer failure or a timeout fails
+  the collective and breaks the group (later collectives raise at once).
+  The own slice is copied with a host memcpy (`copy_self=False` for GPU
+  memory). Tests: `tests/coll.rs` (uneven, zero and 1 MiB slices,
+  exchanged and known sizes, mismatch, missing member, peer death) and
+  `python/test_coll.py` (2 to 4 processes).
+
 Fixes:
 
 - Put chains on endpoints without RDMA no longer read back the last data

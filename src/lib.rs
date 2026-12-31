@@ -414,6 +414,23 @@ impl Op {
     pub fn is_done(&self) -> bool {
         self.done.is_some()
     }
+    pub fn is_recv_op(&self) -> bool {
+        self.is_recv
+    }
+    /// The result once [`Endpoint::test`] returned true: the transferred
+    /// length, or the error.
+    pub fn result(&self) -> Option<&Result<usize>> {
+        self.done.as_ref()
+    }
+    /// The owned buffer of a completed op (posted with `post_send` or
+    /// `post_recv`); None while UCX still owns it.
+    pub fn take_buf(&mut self) -> Option<Vec<u8>> {
+        if self.req.is_null() {
+            self.buf.take()
+        } else {
+            None
+        }
+    }
 }
 
 type Callback = Box<dyn FnMut(&Event)>;
@@ -1364,6 +1381,17 @@ impl Endpoint {
         self.stats.cancel_deferred += 1;
         self.canceled.push((op.req, op.is_recv, op.buf.take()));
         op.req = std::ptr::null_mut();
+    }
+
+    /// Gives up a pending op: cancels it and marks it failed with
+    /// `error`. A receive into caller memory that UCX does not release at
+    /// once stays owned by UCX until a later [`Endpoint::progress`] reaps
+    /// it (see [`Endpoint::post_recv_ptr`]).
+    pub fn abandon(&mut self, op: &mut Op, error: Error) {
+        if op.done.is_none() {
+            self.cancel(op);
+            op.done = Some(Err(error));
+        }
     }
 
     /// Progresses until `op` completes or `timeout` passes (then cancels it).

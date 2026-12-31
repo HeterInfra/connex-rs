@@ -39,6 +39,9 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod coll;
+pub use coll::{AllToAllV, CollWork, Group};
+
 const K_RKEY_REQ: u8 = 1;
 const K_RKEY_REP: u8 = 2;
 const K_INVAL: u8 = 3;
@@ -163,6 +166,12 @@ pub struct EngineStats {
     pub wakeups: u64,
     /// State dumps written by CONNEX_RS_STALL_DUMP_S.
     pub stall_dumps: u64,
+    /// Collectives started, failed, and their posted messages.
+    pub colls: u64,
+    pub coll_failures: u64,
+    pub coll_msgs: u64,
+    /// Collectives running now.
+    pub colls_running: usize,
 }
 
 // ------------------------------------------------------------- completions
@@ -332,6 +341,11 @@ enum Cmd {
     TestPanic,
     /// Test hook: the progress thread sleeps this long inside a command.
     TestBlock(Duration),
+    /// One collective (all its per-peer messages).
+    Coll {
+        cuda_ctx: usize,
+        req: Box<coll::CollReq>,
+    },
 }
 
 struct Shared {
@@ -1123,6 +1137,8 @@ struct State {
     remote: HashMap<LogicalId, RemotePeer>,
     inflight: Vec<Inflight>,
     chains: HashMap<u64, VecDeque<Chain>>,
+    /// Running collectives (coll.rs).
+    colls: Vec<coll::Coll>,
     unreg: Vec<PendingUnreg>,
     /// Requests whose callers were already answered (peer closed); UCX
     /// completes them with an error later and they are freed then.
@@ -1363,6 +1379,7 @@ fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cud
         remote: HashMap::new(),
         inflight: Vec::new(),
         chains: HashMap::new(),
+        colls: Vec::new(),
         unreg: Vec::new(),
         orphans: Vec::new(),
         need_flush: Vec::new(),
@@ -1411,6 +1428,7 @@ fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cud
         work |= st.check_inflight();
         at(SITE_CHAINS);
         work |= st.check_chains();
+        work |= st.check_colls();
         at(SITE_FLUSH);
         st.flush_batch(); // puts the chains just posted
         at(SITE_UNREG);
@@ -1468,6 +1486,7 @@ fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cud
             .iter()
             .map(|o| o.deadline)
             .chain(st.unreg.iter().map(|u| u.deadline))
+            .chain(st.colls.iter().map(|c| c.deadline()))
         {
             wait = wait.min(d.saturating_duration_since(now));
         }
@@ -1521,6 +1540,7 @@ fn fail_cmd(c: Cmd, e: Error) {
         | Cmd::Chain { done, .. }
         | Cmd::Connect { done, .. }
         | Cmd::Disconnect { done, .. } => done.set(Err(e)),
+        Cmd::Coll { req, .. } => coll::fail_req(req, e),
         Cmd::Stats { .. } | Cmd::Dump { .. } | Cmd::TestPanic | Cmd::TestBlock(_) => {}
     }
 }
@@ -1539,6 +1559,7 @@ impl State {
             return;
         }
         self.torn_down = true;
+        self.cancel_colls();
         for p in self.ep.peers() {
             self.ep.drop_peer(&p);
         }
@@ -1725,6 +1746,10 @@ impl State {
             }
             Cmd::TestPanic => panic!("connex-rs test panic"),
             Cmd::TestBlock(d) => std::thread::sleep(d),
+            Cmd::Coll { cuda_ctx, req } => {
+                self.use_cuda_ctx(cuda_ctx);
+                self.start_coll(req);
+            }
             Cmd::Stats { out } => {
                 let mut s = self.stats.clone();
                 s.ep = self.ep.stats();
@@ -1732,6 +1757,7 @@ impl State {
                 s.region_bytes = self.local.values().map(|r| r.region.len).sum();
                 s.remote_rkeys = self.remote.values().map(|p| p.regions.len()).sum();
                 s.inflight = self.inflight.len();
+                s.colls_running = self.colls.len();
                 let _ = out.send(s);
             }
             Cmd::Dump { out } => {
@@ -2626,6 +2652,7 @@ impl State {
                     if let Some(p) = peer {
                         self.up.remove(p);
                         self.peer_gone(p, Error::PeerFailed(p.clone()));
+                        self.coll_peer_gone(p);
                     }
                     self.publish(ev);
                 }
