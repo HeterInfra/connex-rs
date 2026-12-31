@@ -285,8 +285,9 @@ impl Engine {
 pub(super) struct Coll {
     req: Box<CollReq>,
     phase: u64,
-    /// Rank of each posted op (index into `ops`), and the size it must move.
-    ops: Vec<(usize, u64, Op)>,
+    /// Per posted op: peer rank, the size it must move, the op, and
+    /// whether its result was checked (an op can complete when posted).
+    ops: Vec<(usize, u64, Op, bool)>,
     recv_sizes: Vec<u64>,
 }
 
@@ -344,13 +345,13 @@ impl State {
         for &j in &peers {
             let id = c.req.members[j].id.clone();
             let op = self.ep.post_recv(&id, corr, vec![0u8; 8])?;
-            c.ops.push((j, 8, op));
+            c.ops.push((j, 8, op, false));
         }
         for &j in &peers {
             let id = c.req.members[j].id.clone();
             let buf = c.req.a.send_sizes[j].to_le_bytes().to_vec();
             let op = self.ep.post_send(&id, corr, buf)?;
-            c.ops.push((j, 8, op));
+            c.ops.push((j, 8, op, false));
         }
         Ok(())
     }
@@ -377,7 +378,7 @@ impl State {
             // SAFETY: the caller keeps the receive buffer alive until the
             // collective completes (documented on the Python API).
             let op = unsafe { self.ep.post_recv_ptr(&id, corr, ptr, len as usize)? };
-            posted.push((j, len, op));
+            posted.push((j, len, op, false));
         }
         for &j in &peers {
             let len = a.send_sizes[j];
@@ -388,7 +389,7 @@ impl State {
             let ptr = (a.send + c.req.send_displs[j]) as *const u8;
             // SAFETY: as above, for the send buffer.
             let op = unsafe { self.ep.post_send_ptr(&id, corr, ptr, len as usize)? };
-            posted.push((j, len, op));
+            posted.push((j, len, op, false));
         }
         c.ops.extend(posted);
         let len = a.send_sizes[r];
@@ -417,13 +418,14 @@ impl State {
         let colls = std::mem::take(&mut self.colls);
         for mut c in colls {
             let mut err = None;
-            for (j, want, op) in c.ops.iter_mut() {
-                if op.is_done() {
+            for (j, want, op, checked) in c.ops.iter_mut() {
+                if *checked {
                     continue;
                 }
-                if !self.ep.test(op) {
+                if !op.is_done() && !self.ep.test(op) {
                     continue;
                 }
+                *checked = true;
                 any = true;
                 match op.result() {
                     Some(Ok(len)) if *len as u64 == *want => {}
@@ -450,7 +452,9 @@ impl State {
                     break;
                 }
             }
-            if err.is_none() && now >= c.req.deadline && c.ops.iter().any(|(_, _, o)| !o.is_done())
+            if err.is_none()
+                && now >= c.req.deadline
+                && c.ops.iter().any(|(_, _, o, _)| !o.is_done())
             {
                 err = Some(Error::Timeout);
             }
@@ -458,12 +462,12 @@ impl State {
                 self.fail_coll(c, e);
                 continue;
             }
-            if c.ops.iter().any(|(_, _, o)| !o.is_done()) {
+            if c.ops.iter().any(|(_, _, o, _)| !o.is_done()) {
                 self.colls.push(c);
                 continue;
             }
             if c.phase == PHASE_COUNTS {
-                for (j, _, op) in c.ops.drain(..) {
+                for (j, _, op, _) in c.ops.drain(..) {
                     let mut op = op;
                     if op.is_recv_op() {
                         let b = op.take_buf().unwrap_or_default();
@@ -485,7 +489,7 @@ impl State {
 
     /// Fails `c`: abandons its pending ops and breaks its group.
     pub(super) fn fail_coll(&mut self, mut c: Coll, e: Error) {
-        for (_, _, op) in c.ops.iter_mut() {
+        for (_, _, op, _) in c.ops.iter_mut() {
             self.ep.abandon(op, Error::Canceled);
         }
         c.req.broken.store(true, Ordering::SeqCst);

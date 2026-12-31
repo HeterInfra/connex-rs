@@ -162,7 +162,15 @@ fn two_ranks_and_single_rank() {
 
 #[test]
 fn size_mismatch_breaks_the_group() {
-    let w = world("a2amis", 3);
+    // Several rounds: the short receive can complete when it is posted (the
+    // message arrived first) or later, and both must be caught.
+    for round in 0..6 {
+        mismatch_round(round);
+    }
+}
+
+fn mismatch_round(round: usize) {
+    let w = world(&format!("a2amis{round}"), 3);
     let out = all_ranks(&w, |e, g| {
         let n = g.size();
         let r = g.rank();
