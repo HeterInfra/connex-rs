@@ -782,6 +782,12 @@ impl PyEngine {
         py.allow_threads(move || e.debug_dump(Duration::from_millis(timeout_ms)))
     }
 
+    /// Test hook: the progress thread sleeps `ms` inside a command, as if
+    /// stuck in a blocking call.
+    fn _test_block(&self, ms: u64) {
+        self.e.test_block(std::time::Duration::from_millis(ms));
+    }
+
     /// Where the progress thread is, read without its help: loops (passes
     /// so far; stops moving when it is stuck), site (step of the current
     /// pass), pass_ns (time in the current pass), stopped.

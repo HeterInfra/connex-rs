@@ -7,6 +7,11 @@ chain to it then cannot complete over TCP, so the sender's progress thread
 must write one CONNEX_RS_STALL_DUMP to stderr naming the stuck chain and
 RMA, while debug_dump() keeps answering and progress_state() keeps moving.
 
+Second case ("stuck"): the progress thread itself is held inside one call
+(test hook). The side watchdog must name the step and print the thread's
+native stack (signal handler, no ptrace), and debug_dump() must say the
+thread did not answer.
+
 usage: PYTHONPATH=<dir with connex_rs> UCX_TLS=tcp python3 python/test_stall_dump.py
 """
 import json
@@ -70,9 +75,44 @@ def sender():
             p.kill()
 
 
+def stuck_child():
+    import connex_rs
+    e = connex_rs.Engine("sd", 2, listen_ip="127.0.0.1")
+    e._test_block(2500)
+    time.sleep(1.5)
+    s1 = e.progress_state()
+    d = e.debug_dump(timeout_ms=300)
+    time.sleep(1.5)
+    s2 = e.progress_state()
+    print(json.dumps({"s1": s1, "s2": s2, "dump": d}), flush=True)
+    e.close()
+
+
+def stuck():
+    env = dict(os.environ, CONNEX_RS_STALL_DUMP_S="0.5")
+    r = subprocess.run([sys.executable, __file__, "stuck"], env=env,
+                       capture_output=True, text=True, timeout=60)
+    print(r.stderr)
+    assert r.returncode == 0, r.returncode
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    err = r.stderr
+    assert out["s1"]["site"] == "commands", out
+    assert "did not answer" in out["dump"], out["dump"]
+    assert out["s2"]["loops"] > out["s1"]["loops"], out
+    assert "stuck in one pass" in err and "step commands" in err, err
+    assert "native stack of tid" in err and "end of stack" in err, err
+    stack = err.split("native stack of tid", 1)[1].split("end of stack", 1)[0]
+    assert "nanosleep" in stack or "connex_rs" in stack, stack
+    assert err.count("stuck in one pass") == 1, err
+    print("OK test_stall_dump stuck")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "peer":
         peer()
+    elif len(sys.argv) > 1 and sys.argv[1] == "stuck":
+        stuck_child()
     else:
         os.environ.setdefault("CONNEX_RS_STALL_DUMP_S", "0.5")
         sender()
+        stuck()

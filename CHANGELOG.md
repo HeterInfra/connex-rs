@@ -22,6 +22,13 @@ Debugging:
   chain waiting for its doorbell or for the peer's gate is not a stall.
   `stats()["stall_dumps"]` counts the dumps. `python/test_stall_dump.py`
   stops a peer process and checks the dump.
+- With `CONNEX_RS_STALL_DUMP_S` set, a side thread also watches the progress
+  loop from outside. When one pass of the loop lasts that long (the thread
+  is stuck inside a UCX, CUDA or system call, so its own dump cannot run),
+  it prints the step, the kernel state, wait channel and syscall of the
+  thread, and makes the thread print its native stack through a signal
+  handler (`SIGRTMIN+7`, `backtrace_symbols_fd`). No ptrace needed. Once per
+  stuck pass.
 
 Docs:
 

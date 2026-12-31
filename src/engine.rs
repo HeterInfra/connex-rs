@@ -330,6 +330,8 @@ enum Cmd {
     },
     /// Test hook: panics the progress thread.
     TestPanic,
+    /// Test hook: the progress thread sleeps this long inside a command.
+    TestBlock(Duration),
 }
 
 struct Shared {
@@ -353,6 +355,10 @@ struct Shared {
     loops: AtomicU64,
     loop_ns: AtomicU64,
     site: AtomicU64,
+    /// Kernel tid and pthread_t of the progress thread (0 until it runs),
+    /// for the stall watchdog's native stack capture.
+    tid: AtomicU64,
+    pthread: AtomicU64,
 }
 
 const SITE_NAMES: [&str; 9] = [
@@ -479,6 +485,8 @@ impl Engine {
             loops: AtomicU64::new(0),
             loop_ns: AtomicU64::new(crate::now_ns()),
             site: AtomicU64::new(0),
+            tid: AtomicU64::new(0),
+            pthread: AtomicU64::new(0),
         });
         let (tx, rx) = mpsc::channel();
         let sh = shared.clone();
@@ -491,6 +499,10 @@ impl Engine {
                 // when the context and endpoints are created, so the thread
                 // that creates them needs the caller's CUDA context.
                 crate::cuda_ctx_set(cuda_ctx);
+                sh.tid
+                    .store(unsafe { libc::gettid() } as u64, Ordering::SeqCst);
+                sh.pthread
+                    .store(unsafe { libc::pthread_self() } as u64, Ordering::SeqCst);
                 let sh2 = sh.clone();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(c2, sh, tx, cuda_ctx)
@@ -532,6 +544,9 @@ impl Engine {
             .clone()
             .unwrap_or_else(|| cfg.listen_ip.clone());
         let url = PeerUrl::format(&ip, port, &cfg.id);
+        if let Some(limit) = stall_dump_limit() {
+            spawn_stall_watchdog(shared.clone(), limit, cfg.id.to_string());
+        }
         Ok(Engine {
             shared,
             thread: Mutex::new(Some(thread)),
@@ -875,6 +890,13 @@ impl Engine {
         self.shared.push(Cmd::TestPanic);
     }
 
+    /// Test hook: the progress thread sleeps for `d` inside a command, as
+    /// if stuck in a blocking call (exercises the stall watchdog).
+    #[doc(hidden)]
+    pub fn test_block(&self, d: Duration) {
+        self.shared.push(Cmd::TestBlock(d));
+    }
+
     /// Stops the progress thread (closes all endpoints). Idempotent.
     pub fn shutdown(&self) {
         let t = self.thread.lock().unwrap().take();
@@ -1152,6 +1174,123 @@ fn hdr(kind: u8, words: &[u64]) -> Vec<u8> {
     v
 }
 
+/// CONNEX_RS_STALL_DUMP_S=<seconds>, if set to a positive number.
+fn stall_dump_limit() -> Option<Duration> {
+    std::env::var("CONNEX_RS_STALL_DUMP_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(Duration::from_secs_f64)
+}
+
+/// Signal used to make a stuck progress thread print its own stack.
+fn stack_signal() -> libc::c_int {
+    libc::SIGRTMIN() + 7
+}
+
+extern "C" {
+    fn backtrace(buf: *mut *mut libc::c_void, size: libc::c_int) -> libc::c_int;
+    fn backtrace_symbols_fd(buf: *const *mut libc::c_void, size: libc::c_int, fd: libc::c_int);
+}
+
+/// Runs on the progress thread when the watchdog signals it: writes the
+/// thread's native stack to stderr. backtrace() was called once before the
+/// handler was installed, so it does not allocate here.
+extern "C" fn stack_handler(_: libc::c_int) {
+    let mut buf = [std::ptr::null_mut::<libc::c_void>(); 64];
+    unsafe {
+        let n = backtrace(buf.as_mut_ptr(), buf.len() as libc::c_int);
+        backtrace_symbols_fd(buf.as_ptr(), n, 2);
+    }
+}
+
+fn install_stack_handler() -> bool {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    static OK: AtomicBool = AtomicBool::new(false);
+    ONCE.call_once(|| unsafe {
+        // Loads libgcc_s now, outside the signal handler.
+        let mut buf = [std::ptr::null_mut::<libc::c_void>(); 4];
+        backtrace(buf.as_mut_ptr(), buf.len() as libc::c_int);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = stack_handler as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        OK.store(
+            libc::sigaction(stack_signal(), &sa, std::ptr::null_mut()) == 0,
+            Ordering::SeqCst,
+        );
+    });
+    OK.load(Ordering::SeqCst)
+}
+
+/// With CONNEX_RS_STALL_DUMP_S set: a side thread that watches the
+/// progress loop from outside. When one pass of the loop has lasted
+/// `limit` (the thread is stuck inside a UCX, CUDA or system call, so its
+/// own stall dump cannot run), it prints the step, the kernel wait channel
+/// and state of the thread, and makes the thread print its native stack
+/// (a signal handler running backtrace(); no ptrace needed). Once per
+/// stuck pass.
+fn spawn_stall_watchdog(sh: Arc<Shared>, limit: Duration, name: String) {
+    let have_handler = install_stack_handler();
+    let _ = std::thread::Builder::new()
+        .name("connex-rs-watch".into())
+        .spawn(move || {
+            let mut reported = u64::MAX;
+            while !sh.stop.load(Ordering::SeqCst)
+                && !sh.closed.load(Ordering::SeqCst)
+                && !sh.dead.load(Ordering::SeqCst)
+            {
+                std::thread::sleep(Duration::from_millis(100).min(limit));
+                let loops = sh.loops.load(Ordering::Relaxed);
+                let pass = crate::now_ns().saturating_sub(sh.loop_ns.load(Ordering::Relaxed));
+                if loops == reported || pass < limit.as_nanos() as u64 {
+                    continue;
+                }
+                // An idle thread waits in epoll for work (up to a heartbeat
+                // tick, unbounded without one): not a stall.
+                if sh.sleeping.load(Ordering::SeqCst)
+                    && sh.site.load(Ordering::Relaxed) == SITE_SLEEP
+                {
+                    continue;
+                }
+                // Read loops again: a pass that just ended is not stuck.
+                if sh.loops.load(Ordering::Relaxed) != loops {
+                    continue;
+                }
+                reported = loops;
+                let site = SITE_NAMES
+                    .get(sh.site.load(Ordering::Relaxed) as usize)
+                    .copied()
+                    .unwrap_or("?");
+                let tid = sh.tid.load(Ordering::SeqCst);
+                let proc = |f: &str| {
+                    std::fs::read_to_string(format!("/proc/self/task/{tid}/{f}"))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|e| format!("({e})"))
+                };
+                let state = proc("stat")
+                    .rsplit(')')
+                    .next()
+                    .and_then(|r| r.split_whitespace().next().map(str::to_string))
+                    .unwrap_or_default();
+                eprintln!(
+                    "CONNEX_RS_STALL_DUMP {name}: progress thread (tid {tid}) stuck in one pass for {} ms, \
+                     loop {loops}, step {site}, kernel state {state}, wchan {}, syscall {}",
+                    pass / 1_000_000,
+                    proc("wchan"),
+                    proc("syscall"),
+                );
+                let pt = sh.pthread.load(Ordering::SeqCst);
+                if have_handler && pt != 0 {
+                    eprintln!("CONNEX_RS_STALL_DUMP {name}: native stack of tid {tid} follows");
+                    unsafe { libc::pthread_kill(pt as libc::pthread_t, stack_signal()) };
+                    std::thread::sleep(Duration::from_millis(50));
+                    eprintln!("CONNEX_RS_STALL_DUMP {name}: end of stack of tid {tid}");
+                }
+            }
+        });
+}
+
 fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cuda_ctx: usize) {
     let mut ep = match Endpoint::new(cfg.id.clone()) {
         Ok(e) => e,
@@ -1213,11 +1352,7 @@ fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cud
     let mut last_work = Instant::now();
     // CONNEX_RS_STALL_DUMP_S=<seconds>: write a state dump to stderr when
     // an RMA or a chain step has made no progress for that long.
-    let stall_dump = std::env::var("CONNEX_RS_STALL_DUMP_S")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .map(Duration::from_secs_f64);
+    let stall_dump = stall_dump_limit();
     let mut stall_check = Instant::now();
     let at = |site: u64| sh.site.store(site, Ordering::Relaxed);
     while !sh.stop.load(Ordering::SeqCst) {
@@ -1343,7 +1478,7 @@ fn fail_cmd(c: Cmd, e: Error) {
         | Cmd::Chain { done, .. }
         | Cmd::Connect { done, .. }
         | Cmd::Disconnect { done, .. } => done.set(Err(e)),
-        Cmd::Stats { .. } | Cmd::Dump { .. } | Cmd::TestPanic => {}
+        Cmd::Stats { .. } | Cmd::Dump { .. } | Cmd::TestPanic | Cmd::TestBlock(_) => {}
     }
 }
 
@@ -1546,6 +1681,7 @@ impl State {
                 done.set(Ok(()));
             }
             Cmd::TestPanic => panic!("connex-rs test panic"),
+            Cmd::TestBlock(d) => std::thread::sleep(d),
             Cmd::Stats { out } => {
                 let mut s = self.stats.clone();
                 s.ep = self.ep.stats();
