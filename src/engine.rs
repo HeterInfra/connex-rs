@@ -1143,6 +1143,11 @@ struct State {
     gpu_rma_min: u64,
     /// RDMA context: put chains use the fenced sequence.
     rdma: bool,
+    /// Serial chains read back the last data word before the flag. Needed
+    /// only over RDMA (GPU memory written by the NIC); elsewhere a put is
+    /// complete only once remotely complete (its own request and a flush),
+    /// so the data is already in place. CONNEX_RS_CHAIN_READBACK=1 forces it.
+    readback: bool,
     /// [`State::teardown`] ran.
     torn_down: bool,
     /// Logical id (state dumps).
@@ -1340,10 +1345,18 @@ fn run(cfg: EngineConfig, sh: Arc<Shared>, ready: mpsc::Sender<Result<u16>>, cud
         stats: EngineStats::default(),
         gpu_rma_min: crate::gpu_rma_min(),
         rdma: false,
+        readback: true,
         torn_down: false,
         name: cfg.id.to_string(),
     };
     st.rdma = st.ep.is_rdma() && std::env::var_os("CONNEX_RS_CHAIN_SERIAL").is_none();
+    // Without RDMA the readback is a 4-byte GET of (often) GPU memory. Over
+    // TCP the peer's progress thread serves it with a cuda_copy D2H copy and
+    // waits for it; behind a stream parked in cuStreamWaitValue32 on the
+    // same hardware queue that copy never runs and the peer's thread hangs
+    // (EConnex E1-l4). It also costs a round trip per chain.
+    st.readback =
+        st.ep.is_rdma() || std::env::var("CONNEX_RS_CHAIN_READBACK").is_ok_and(|v| v.trim() == "1");
     let spin = cfg.spin;
     let hb_tick = cfg
         .heartbeat
@@ -2126,7 +2139,7 @@ impl State {
                     // peer's PCIe path, so once it returns the data is in
                     // the peer's (GPU) memory, also where the GPU does not
                     // order RDMA writes (GDR "flush", as NCCL does it).
-                    if c.spec.dst == 0 || c.spec.len < 4 {
+                    if c.spec.dst == 0 || c.spec.len < 4 || !self.readback {
                         c.stage = 4;
                         continue;
                     }

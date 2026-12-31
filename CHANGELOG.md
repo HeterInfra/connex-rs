@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Fixes:
+
+- Put chains on endpoints without RDMA no longer read back the last data
+  word before the flag. The readback was a 4-byte GET of the destination,
+  usually GPU memory. Over TCP the peer's progress thread serves such a GET
+  with a CUDA D2H copy and waits for it; when a stream of that process is
+  parked in `cuStreamWaitValue32` on the same hardware queue (default
+  `CUDA_DEVICE_MAX_CONNECTIONS=8`), the copy never runs and the peer's
+  progress thread hangs inside `ucp_worker_progress`, stopping every chain
+  of that rank. Seen as a rare combine stall (about once per 1000 layers)
+  in 4 ranks on 4x A40 with cuda_ipc; `CUDA_DEVICE_MAX_CONNECTIONS=32`
+  also removed it. Without RDMA the readback was not needed: a chain's put
+  counts as done only when it is remotely complete (its own request and a
+  flush), so the data is in place before the flag is sent. RDMA keeps the
+  readback (GPU memory written by the NIC). `CONNEX_RS_CHAIN_READBACK=1`
+  brings it back. Each chain also takes one round trip less.
+
 Debugging:
 
 - `Engine.debug_dump(timeout_ms=2000)` (Rust `Engine::debug_dump`): a text
